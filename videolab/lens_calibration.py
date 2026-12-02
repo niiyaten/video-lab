@@ -260,28 +260,114 @@ def calibrate_dot_grid(
                              errors, accepted, attempted, rejected, overlay_png)
 
 
-def undistort_maps(result: CalibrationResult, size: tuple[int, int], *, alpha: float = 0.0):
-    if not 0 <= alpha <= 1:
+def undistort_output_geometry(
+    result: CalibrationResult,
+    size: tuple[int, int],
+    *,
+    alpha: float = 0.0,
+    expand_canvas: bool = True,
+) -> tuple[np.ndarray, tuple[int, int], tuple[int, int, int, int]]:
+    """Choose the undistorted intrinsics/canvas before allocating remap arrays.
+
+    Full-field mode samples the original image's ENTIRE perimeter (not only
+    its four corners), undistorts those points, and builds a bounding canvas
+    at the original focal-length pixel scale. This retains the rectified
+    position of every border point; empty corners can be black.
+
+    Fixed mode preserves the legacy cv2.getOptimalNewCameraMatrix behavior.
+    """
+    if not math.isfinite(alpha) or not 0 <= alpha <= 1:
         raise ValueError("補正の余白率alphaは0～1で指定してください。")
     if size != result.image_size:
         raise ValueError(
             f"補正対象の解像度{size}が校正時の解像度{result.image_size}と異なります。"
             " 同じ解像度・焦点距離・フォーカスで撮影した画像を使用してください。"
         )
-    optimal, roi = cv2.getOptimalNewCameraMatrix(
-        result.camera_matrix, result.distortion, size, alpha, size,
+    width, height = size
+    if width < 2 or height < 2:
+        raise ValueError("画像の幅・高さは2px以上必要です。")
+    if not expand_canvas:
+        optimal, roi = cv2.getOptimalNewCameraMatrix(
+            result.camera_matrix, result.distortion, size, alpha, size,
+        )
+        return optimal, size, roi
+
+    # A corner-only bounding rectangle is insufficient for tangential
+    # distortion: extrema can lie along an image edge.
+    samples = max(65, min(1025, max(width, height) // 8))
+    xx = np.linspace(0.0, width - 1.0, samples, dtype=np.float64)
+    yy = np.linspace(0.0, height - 1.0, samples, dtype=np.float64)
+    boundary = np.concatenate([
+        np.column_stack((xx, np.zeros_like(xx))),
+        np.column_stack((xx, np.full_like(xx, height - 1.0))),
+        np.column_stack((np.zeros_like(yy), yy)),
+        np.column_stack((np.full_like(yy, width - 1.0), yy)),
+    ]).reshape(-1, 1, 2)
+    normalized = cv2.undistortPoints(
+        boundary, result.camera_matrix, result.distortion,
+    ).reshape(-1, 2)
+    if not np.isfinite(normalized).all():
+        raise ValueError("補正後の座標が不正です。カメラ校正を見直してください。")
+    fx = float(result.camera_matrix[0, 0])
+    fy = float(result.camera_matrix[1, 1])
+    if not (math.isfinite(fx) and math.isfinite(fy) and fx > 0 and fy > 0):
+        raise ValueError("カメラ内部パラメータが不正です。")
+
+    positions = normalized * np.array([fx, fy], dtype=np.float64)
+    minimum = positions.min(axis=0)
+    maximum = positions.max(axis=0)
+    span_x, span_y = maximum - minimum
+    if not (np.isfinite([span_x, span_y]).all() and span_x >= 0 and span_y >= 0):
+        raise ValueError("補正後の画角を推定できません。")
+
+    # Keep the source angular sampling (fx/fy) and add a 2px safety margin.
+    # Even dimensions work directly with yuv420p MP4 without extra padding.
+    padding = 2
+    out_width = max(width, math.ceil(float(span_x) + 1 + 2 * padding))
+    out_height = max(height, math.ceil(float(span_y) + 1 + 2 * padding))
+    out_width += out_width % 2
+    out_height += out_height % 2
+    if (out_width > width * 4 or out_height > height * 4
+            or out_width * out_height > 80_000_000):
+        raise ValueError(
+            f"補正後の必要解像度が{out_width}×{out_height}と大きすぎます。"
+            "ドット検出や校正係数を見直してください。自動的には画像を切り詰めません。"
+        )
+    optimal = result.camera_matrix.copy().astype(np.float64)
+    optimal[0, 0], optimal[1, 1] = fx, fy
+    optimal[0, 1] = 0.0
+    optimal[0, 2] = (out_width - 1 - span_x) / 2 - minimum[0]
+    optimal[1, 2] = (out_height - 1 - span_y) / 2 - minimum[1]
+    optimal[2, :] = (0.0, 0.0, 1.0)
+    return optimal, (out_width, out_height), (0, 0, out_width, out_height)
+
+
+def undistort_maps(
+    result: CalibrationResult, size: tuple[int, int], *,
+    alpha: float = 0.0, expand_canvas: bool = True,
+):
+    optimal, output_size, roi = undistort_output_geometry(
+        result, size, alpha=alpha, expand_canvas=expand_canvas,
     )
     map_x, map_y = cv2.initUndistortRectifyMap(
         result.camera_matrix, result.distortion, None, optimal,
-        size, cv2.CV_32FC1,
+        output_size, cv2.CV_32FC1,
     )
     return map_x, map_y, roi
 
 
-def undistort_image(image: np.ndarray, result: CalibrationResult, *, alpha: float = 0.0) -> np.ndarray:
+def undistort_image(
+    image: np.ndarray, result: CalibrationResult, *,
+    alpha: float = 0.0, expand_canvas: bool = True,
+) -> np.ndarray:
     size = (image.shape[1], image.shape[0])
-    map_x, map_y, _ = undistort_maps(result, size, alpha=alpha)
-    return cv2.remap(image, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+    map_x, map_y, _ = undistort_maps(
+        result, size, alpha=alpha, expand_canvas=expand_canvas,
+    )
+    return cv2.remap(
+        image, map_x, map_y, cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+    )
 
 
 def read_image(path: str | Path) -> np.ndarray:
@@ -303,7 +389,8 @@ def write_png(path: str | Path, image: np.ndarray) -> None:
 
 def undistort_video(
     source: str | Path, destination: str | Path, result: CalibrationResult,
-    *, alpha: float = 0.0, crf: int = 18, preset: str = "veryfast",
+    *, alpha: float = 0.0, expand_canvas: bool = True,
+    crf: int = 18, preset: str = "veryfast",
     on_progress: Progress | None = None,
 ) -> int:
     """Stream OpenCV undistortion to FFmpeg H.264 MP4, one frame at a time."""
@@ -316,7 +403,10 @@ def undistort_video(
         raise ValueError("補正元動画と出力動画は別のパスにしてください。")
     info = read_info(src)
     size = (info.width, info.height)
-    mx, my, _ = undistort_maps(result, size, alpha=alpha)
+    mx, my, _ = undistort_maps(
+        result, size, alpha=alpha, expand_canvas=expand_canvas,
+    )
+    output_height, output_width = mx.shape
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
         raise ValueError("出力ファイルが既に存在します。上書きせず別名を指定してください。")
@@ -325,7 +415,7 @@ def undistort_video(
     command = [
         imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
         "-nostats", "-n",
-        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s:v", f"{info.width}x{info.height}",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-s:v", f"{output_width}x{output_height}",
         "-r", fps, "-i", "pipe:0", "-an",
         "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
         "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
@@ -356,9 +446,12 @@ def undistort_video(
                 errors.seek(0)
                 raise RuntimeError("ひずみ補正動画のエンコードに失敗: " + errors.read()[-1000:])
         actual = read_info(dst)
-        if actual.frame_count != count or abs(actual.fps / info.fps - 1) > 0.0001:
+        if (actual.frame_count != count or abs(actual.fps / info.fps - 1) > 0.0001
+                or actual.width != output_width or actual.height != output_height):
             raise RuntimeError(
-                f"出力動画のフレーム数またはFPSが不一致です（{count}枚 → {actual.frame_count}枚）。"
+                f"出力動画のフレーム数・FPS・解像度が不一致です"
+                f"（枚数 {count}→{actual.frame_count}, "
+                f"サイズ {output_width}x{output_height}→{actual.width}x{actual.height}）。"
             )
         if on_progress:
             on_progress(count, count)

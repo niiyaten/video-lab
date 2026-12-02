@@ -11,7 +11,8 @@ import streamlit as st
 
 from .lens_calibration import (
     CalibrationResult, DotGrid, calibrate_dot_grid, calibration_from_dict,
-    iter_video_samples, read_image, undistort_image, undistort_video,
+    iter_video_samples, read_image, undistort_image, undistort_output_geometry,
+    undistort_video,
 )
 from .progress_ui import JobProgress
 from .video_io import read_info
@@ -228,8 +229,34 @@ def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: P
 
     st.markdown("#### 4. 補正したい画像・動画を選んで出力")
     st.caption("元画像・元動画を変更せず、新しいファイルを作ります。校正時と同じ画角・解像度で撮影してください。")
-    alpha = float(st.slider("画角の保持（0：周辺の黒帯を抑制、1：撮影範囲を広く保持）",
-                            0.0, 1.0, 0.0, 0.05, key="lens_alpha"))
+    canvas_choice = st.radio(
+        "補正後の出力範囲",
+        ["全体像を保持（解像度を自動拡張・推奨）", "元の解像度に固定（周辺が欠ける場合あり）"],
+        horizontal=True, index=0, key="lens_canvas_choice",
+    )
+    expand_canvas = canvas_choice.startswith("全体像")
+    alpha = 0.0
+    if not expand_canvas:
+        alpha = float(st.slider(
+            "固定解像度時の画角（0：周辺をカット、1：黒い余白を増やして広く表示）",
+            0.0, 1.0, 1.0, 0.05, key="lens_alpha",
+        ))
+    st.caption(
+        "自動拡張では、元画像の四辺全体を補正座標に変換して必要なキャンバスサイズを算出し、"
+        "周辺を切り落とさずに出力します。画像の外側や四隅に黒い余白ができることがあります。"
+        "元の画素を追加生成する処理ではありません。"
+    )
+    try:
+        _, predicted_size, _ = undistort_output_geometry(
+            model, model.image_size, alpha=alpha, expand_canvas=expand_canvas,
+        )
+        st.info(
+            f"出力予定解像度：**{model.image_size[0]}×{model.image_size[1]} px**"
+            f" → **{predicted_size[0]}×{predicted_size[1]} px**"
+        )
+    except ValueError as exc:
+        st.error(f"出力画像サイズを求められません: {exc}")
+        return
     output_type = st.radio("補正対象", ["画像→補正PNG", "動画→補正MP4"],
                            horizontal=True, key="lens_output_type")
     if output_type == "画像→補正PNG":
@@ -242,18 +269,22 @@ def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: P
                      type="primary", key="lens_undistort_png"):
             try:
                 name, frame = _load_target_image(upload, image_text)
-                corrected = undistort_image(frame, model, alpha=alpha)
+                corrected = undistort_image(
+                    frame, model, alpha=alpha, expand_canvas=expand_canvas,
+                )
                 ok, png = cv2.imencode(".png", corrected)
                 if not ok:
                     raise RuntimeError("補正画像をPNGに変換できません。")
                 st.session_state["lens_png"] = bytes(png)
                 st.session_state["lens_png_name"] = Path(name).stem + "_undistorted.png"
+                st.session_state["lens_png_settings"] = (expand_canvas, alpha)
                 st.session_state["lens_preview_before"] = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 st.session_state["lens_preview"] = cv2.cvtColor(corrected, cv2.COLOR_BGR2RGB)
                 st.success("画像の補正が完了しました。")
             except Exception as exc:
                 st.error(f"補正失敗: {exc}")
-        if st.session_state.get("lens_png"):
+        if (st.session_state.get("lens_png")
+                and st.session_state.get("lens_png_settings") == (expand_canvas, alpha)):
             before_col, after_col = st.columns(2)
             before_col.image(st.session_state["lens_preview_before"], caption="元画像", use_container_width=True)
             after_col.image(st.session_state["lens_preview"], caption="レンズひずみ補正後", use_container_width=True)
@@ -288,9 +319,11 @@ def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: P
                 ok, frame = cap.read()
                 if not ok:
                     raise ValueError("動画の先頭フレームを読み込めません。")
-                corrected = undistort_image(frame, model, alpha=alpha)
+                corrected = undistort_image(
+                    frame, model, alpha=alpha, expand_canvas=expand_canvas,
+                )
                 st.session_state["lens_video_preview"] = (
-                    str(target_video), alpha,
+                    str(target_video), alpha, expand_canvas,
                     cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
                     cv2.cvtColor(corrected, cv2.COLOR_BGR2RGB),
                 )
@@ -300,10 +333,10 @@ def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: P
                 if cap is not None:
                     cap.release()
         video_preview = st.session_state.get("lens_video_preview")
-        if video_preview is not None and target_video is not None and video_preview[:2] == (str(target_video), alpha):
+        if video_preview is not None and target_video is not None and video_preview[:3] == (str(target_video), alpha, expand_canvas):
             before_col, after_col = st.columns(2)
-            before_col.image(video_preview[2], caption="元動画の先頭フレーム", use_container_width=True)
-            after_col.image(video_preview[3], caption="補正後の先頭フレーム", use_container_width=True)
+            before_col.image(video_preview[3], caption="元動画の先頭フレーム", use_container_width=True)
+            after_col.image(video_preview[4], caption="補正後の先頭フレーム", use_container_width=True)
         if st.button("補正済みMP4を書き出す", type="primary", key="lens_undistort_video",
                      disabled=target_video is None or not target_video.is_file()):
             progress = JobProgress("レンズひずみ補正動画")
@@ -314,12 +347,18 @@ def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: P
                     raise ValueError("保存先の拡張子は.mp4にしてください。")
                 if not destination.parent.is_dir():
                     raise ValueError("保存先フォルダが存在しません。")
-                count = undistort_video(target_video, destination, model,
-                                        alpha=alpha, crf=crf, preset=preset,
-                                        on_progress=progress.update)
+                count = undistort_video(
+                    target_video, destination, model,
+                    alpha=alpha, expand_canvas=expand_canvas,
+                    crf=crf, preset=preset,
+                    on_progress=progress.update,
+                )
                 progress.finish(f"{count:,}フレーム出力")
                 st.session_state["lens_video_path"] = str(destination)
-                st.success(f"補正済み動画を保存しました: {destination}")
+                st.success(
+                    f"補正済み動画を保存しました: {destination}"
+                    f"（{predicted_size[0]}×{predicted_size[1]} px）"
+                )
             except Exception as exc:
                 progress.fail()
                 st.error(f"動画補正失敗: {exc}")
