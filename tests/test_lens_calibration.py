@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 
 from videolab.lens_calibration import (
-    DotGrid, calibrate_dot_grid, calibration_from_dict, detect_dot_grid,
+    DotGrid, DotDetectionOptions, calibrate_dot_grid, calibration_from_dict,
+    detect_dot_grid, inspect_dot_grid_samples, calibrate_inspected_dot_grid,
     iter_video_samples, read_image, undistort_image, undistort_video,
     undistort_output_geometry, write_png,
 )
@@ -189,3 +190,50 @@ def test_bad_lens_parameters_do_not_silently_crop():
         assert dimensions[0] >= 640 and dimensions[1] >= 480
     except ValueError as exc:
         assert "校正" in str(exc) or "大きすぎ" in str(exc)
+
+
+
+def test_inspect_calibration_images_before_approving(tmp_path):
+    board = DotGrid(7, 5, 10)
+    views = make_dot_views(board, n=11)
+    # A random cluster of non-circular dark shapes is not a dot grid.
+    clutter = np.full_like(views[0][1], 255)
+    cv2.rectangle(clutter, (20, 20), (230, 38), (0, 0, 0), -1)
+    cv2.rectangle(clutter, (125, 70), (155, 390), (0, 0, 0), -1)
+    sources = views + [("background-only", clutter)]
+    batch = inspect_dot_grid_samples(sources, board)
+    assert batch.attempted == 12
+    assert batch.observations[-1].centers is None
+    assert batch.observations[-1].suggested is False
+    assert len(batch.observations[-1].preview_jpeg) > 100
+    assert sum(o.suggested for o in batch.observations) >= 8
+    selected = [i for i, o in enumerate(batch.observations) if o.suggested]
+    model = calibrate_inspected_dot_grid(batch, selected)
+    assert len(model.accepted_labels) >= 8
+    assert model.rms_px >= 0
+    assert any("background-only" in name for name in model.rejected_labels)
+
+
+def test_detector_has_manual_quality_controls():
+    board = DotGrid()
+    image = make_dot_views(board, n=1)[0][1]
+    ordinary = detect_dot_grid(image, board)
+    assert ordinary is not None
+    tuned = DotDetectionOptions(
+        min_area_px=10, min_convexity=0.8,
+        allow_clustering=False,
+    )
+    assert detect_dot_grid(image, board, tuned) is not None
+    with pytest.raises(ValueError, match="最大ドット面積"):
+        DotDetectionOptions(min_area_px=30, max_area_px=20)
+
+
+def test_cannot_include_frame_without_grid():
+    board = DotGrid()
+    views = make_dot_views(board, n=10)
+    blank = np.full_like(views[0][1], 255)
+    batch = inspect_dot_grid_samples(views + [("blank", blank)], board)
+    with pytest.raises(ValueError, match="未検出"):
+        calibrate_inspected_dot_grid(batch, [0, 1, len(batch.observations) - 1])
+    with pytest.raises(ValueError, match="最低3"):
+        calibrate_inspected_dot_grid(batch, [0, 1])
