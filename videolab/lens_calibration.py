@@ -58,8 +58,29 @@ class DotGrid:
         return points
 
 
-def detect_dot_grid(image: np.ndarray, board: DotGrid) -> np.ndarray | None:
-    """Locate all circle centers. None means the full board was not detected."""
+
+@dataclass(frozen=True)
+class DotDetectionOptions:
+    """Conservative defaults; noisy backgrounds should not be auto-calibrated."""
+    min_area_px: float = 12.0
+    max_area_px: float = 0.0  # 0: relative to source image area
+    min_convexity: float = 0.7
+    allow_clustering: bool = False
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.min_area_px) and self.min_area_px >= 3):
+            raise ValueError("最小ドット面積は3px²以上です。")
+        if not (math.isfinite(self.max_area_px) and self.max_area_px >= 0):
+            raise ValueError("最大ドット面積は0（自動）または正の値です。")
+        if self.max_area_px and self.max_area_px <= self.min_area_px:
+            raise ValueError("最大ドット面積は最小面積より大きくしてください。")
+        if not (math.isfinite(self.min_convexity) and 0 <= self.min_convexity < 1):
+            raise ValueError("凸形状度は0以上1未満にしてください。")
+
+
+def _find_dot_grid(
+    image: np.ndarray, board: DotGrid, options: DotDetectionOptions,
+) -> tuple[np.ndarray | None, list[cv2.KeyPoint]]:
     if image is None or image.ndim not in (2, 3):
         raise ValueError("画像を読み込めません。")
     if image.dtype != np.uint8:
@@ -70,28 +91,280 @@ def detect_dot_grid(image: np.ndarray, board: DotGrid) -> np.ndarray | None:
     params.maxThreshold = 250
     params.thresholdStep = 8
     params.filterByArea = True
-    params.minArea = 8
-    params.maxArea = float(max(image.shape[:2]) ** 2)
+    params.minArea = options.min_area_px
+    params.maxArea = (options.max_area_px if options.max_area_px else float(gray.shape[0] * gray.shape[1]) / 8)
+    if params.maxArea <= params.minArea:
+        params.maxArea = params.minArea + 1
     params.filterByColor = True
     params.blobColor = 0 if board.dots == "dark" else 255
-    params.filterByCircularity = False  # tilted circular markers look elliptical
-    params.filterByConvexity = False
+    # Convexity excludes many irregular background reflections and edges.
+    # Circularity/inertia are intentionally disabled: tilted dots are ellipses.
+    params.filterByCircularity = False
+    params.filterByConvexity = options.min_convexity > 0
+    if params.filterByConvexity:
+        params.minConvexity = options.min_convexity
     params.filterByInertia = False
     params.minDistBetweenBlobs = 3
     detector = cv2.SimpleBlobDetector_create(params)
-    pattern_flag = cv2.CALIB_CB_SYMMETRIC_GRID if board.layout == "symmetric" else cv2.CALIB_CB_ASYMMETRIC_GRID
-    for flag in (pattern_flag, pattern_flag | cv2.CALIB_CB_CLUSTERING):
+    keypoints = detector.detect(gray)
+    pattern_flag = (
+        cv2.CALIB_CB_SYMMETRIC_GRID if board.layout == "symmetric"
+        else cv2.CALIB_CB_ASYMMETRIC_GRID
+    )
+    flags_to_try = [pattern_flag]
+    # OpenCV documents clustering as sensitive to background clutter.
+    if options.allow_clustering:
+        flags_to_try.append(pattern_flag | cv2.CALIB_CB_CLUSTERING)
+    for flags in flags_to_try:
         try:
             found, centers = cv2.findCirclesGrid(
                 gray, (board.columns, board.rows),
-                flags=flag, blobDetector=detector,
+                flags=flags, blobDetector=detector,
             )
         except cv2.error:
             continue
         if found and centers is not None and len(centers) == board.columns * board.rows:
-            return np.asarray(centers, dtype=np.float32).reshape(-1, 1, 2)
-    return None
+            return np.asarray(centers, dtype=np.float32).reshape(-1, 1, 2), keypoints
+    return None, keypoints
 
+
+def detect_dot_grid(
+    image: np.ndarray, board: DotGrid,
+    options: DotDetectionOptions | None = None,
+) -> np.ndarray | None:
+    """Return ordered grid centers or None, avoiding clustering by default."""
+    centers, _ = _find_dot_grid(image, board, options or DotDetectionOptions())
+    return centers
+
+
+@dataclass
+class DotObservation:
+    label: str
+    centers: np.ndarray | None
+    preview_jpeg: bytes
+    candidate_blobs: int
+    issue: str = ""
+    suggested: bool = False
+
+
+@dataclass
+class DotDetectionBatch:
+    board: DotGrid
+    image_size: tuple[int, int]
+    observations: list[DotObservation]
+
+    @property
+    def attempted(self) -> int:
+        return len(self.observations)
+
+
+def _grid_diagnostic(
+    corners: np.ndarray, board: DotGrid,
+) -> tuple[str, float]:
+    """Flag folded / highly inconsistent grids for manual inspection.
+
+    A projective fit is a diagnostic, not a final camera model. Strong
+    radial distortion may inflate the residual: the user can opt in
+    manually after examining detected points.
+    """
+    pts = corners.reshape(board.rows, board.columns, 2).astype(np.float64)
+    along_col = pts[:, 1:, :] - pts[:, :-1, :]
+    along_row = pts[1:, :, :] - pts[:-1, :, :]
+    spacing = np.linalg.norm(along_col, axis=2)
+    spacing = np.concatenate((spacing.ravel(), np.linalg.norm(along_row, axis=2).ravel()))
+    if np.min(spacing) < 3.0:
+        return "ドット間隔が小さすぎる／重複がある", float("inf")
+    cross = along_col[:-1] * 0  # allocate consistent shape
+    cross = (
+        along_col[:-1, :, 0] * along_row[:, :-1, 1]
+        - along_col[:-1, :, 1] * along_row[:, :-1, 0]
+    )
+    if (np.any(cross > 0) and np.any(cross < 0)) or np.any(np.abs(cross) < 1e-4):
+        return "グリッドの行列が交差・反転している", float("inf")
+    src = board.object_points()[:, :2].astype(np.float64)
+    dst = corners.reshape(-1, 2).astype(np.float64)
+    h, _ = cv2.findHomography(src, dst, method=0)
+    if h is None or not np.isfinite(h).all():
+        return "グリッド形状を検証できない", float("inf")
+    predicted = cv2.perspectiveTransform(src.reshape(-1, 1, 2), h).reshape(-1, 2)
+    error = np.linalg.norm(predicted - dst, axis=1)
+    norm_error = float(np.quantile(error, 0.9) / np.median(spacing))
+    if not math.isfinite(norm_error):
+        return "グリッド形状が不正", float("inf")
+    if norm_error > 0.28:
+        return "並びが不規則（ドット誤検出または大きなひずみの可能性）", norm_error
+    return "", norm_error
+
+
+def _make_detection_preview(
+    image: np.ndarray, corners: np.ndarray | None,
+    keypoints: list[cv2.KeyPoint], board: DotGrid,
+) -> bytes:
+    """Compact annotated JPEG; avoid retaining full-res video frames."""
+    overlay = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
+    # Amber: all candidate blobs; grid points are then drawn in green.
+    for kp in keypoints:
+        x, y = tuple(int(round(v)) for v in kp.pt)
+        cv2.circle(overlay, (x, y), max(2, int(round(kp.size / 2))),
+                   (0, 170, 255), 1, cv2.LINE_AA)
+    if corners is not None:
+        cv2.drawChessboardCorners(overlay, (board.columns, board.rows), corners, True)
+        p = corners.reshape(-1, 2)
+        for index, color in ((0, (0, 0, 255)), (len(p) - 1, (255, 0, 0))):
+            center = tuple(int(round(v)) for v in p[index])
+            cv2.circle(overlay, center, 9, color, 2, cv2.LINE_AA)
+        cv2.putText(overlay, "GRID FOUND: red=first, blue=last",
+                    (12, min(40, image.shape[0] - 1)), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7, (0, 255, 0), 2, cv2.LINE_AA)
+    else:
+        cv2.putText(overlay, "NO COMPLETE GRID",
+                    (12, min(40, image.shape[0] - 1)), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7, (0, 0, 255), 2, cv2.LINE_AA)
+    h, w = overlay.shape[:2]
+    scale = min(1.0, 1000.0 / max(w, h))
+    if scale < 1:
+        overlay = cv2.resize(overlay, (max(1, round(w * scale)), max(1, round(h * scale))),
+                             interpolation=cv2.INTER_AREA)
+    ok, encoded = cv2.imencode(".jpg", overlay, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    return bytes(encoded) if ok else b""
+
+
+def inspect_dot_grid_samples(
+    sources: ImageSource, board: DotGrid,
+    on_progress: Progress | None = None,
+    *, options: DotDetectionOptions | None = None,
+) -> DotDetectionBatch:
+    """Detect first and retain reviewable overlays, without calibrating yet."""
+    opts = options or DotDetectionOptions()
+    observations: list[DotObservation] = []
+    size: tuple[int, int] | None = None
+    previous: list[np.ndarray] = []
+    for label, frame in sources:
+        if frame is None or frame.ndim not in (2, 3) or frame.dtype != np.uint8:
+            raise ValueError(f"8bit画像を読み込めません: {label}")
+        current_size = (frame.shape[1], frame.shape[0])
+        if size is None:
+            size = current_size
+        if size != current_size:
+            # Per-view explicit warning, no silent use of mixed resolutions.
+            observations.append(DotObservation(
+                label, None, b"", 0,
+                f"解像度が不一致 {current_size}（必要 {size}）",
+            ))
+        else:
+            centers, keypoints = _find_dot_grid(frame, board, opts)
+            issue = "グリッド未検出"
+            suggested = False
+            if centers is not None:
+                issue, _ = _grid_diagnostic(centers, board)
+                if not issue and any(
+                    np.sqrt(np.mean(np.sum(
+                        (centers.reshape(-1, 2) - prev.reshape(-1, 2)) ** 2,
+                        axis=1,
+                    ))) < max(3.0, min(size) * 0.004)
+                    for prev in previous
+                ):
+                    issue = "ほぼ同じ位置の画像（重複）"
+                if not issue:
+                    previous.append(centers)
+                    suggested = True
+            preview = _make_detection_preview(frame, centers, keypoints, board)
+            observations.append(DotObservation(
+                label, centers, preview, len(keypoints), issue, suggested,
+            ))
+        if on_progress:
+            on_progress(len(observations), 0)
+    if size is None:
+        raise ValueError("校正画像がありません。")
+    return DotDetectionBatch(board, size, observations)
+
+
+def calibrate_inspected_dot_grid(
+    batch: DotDetectionBatch, selected_indices: Iterable[int],
+    *, min_views: int = 3,
+) -> CalibrationResult:
+    """Calibrate only manually approved frames; reject high outliers by residual."""
+    selected = list(dict.fromkeys(int(x) for x in selected_indices))
+    if min_views < 3 or len(selected) < min_views:
+        raise ValueError(f"校正には最低{min_views}枚の選択画像が必要です。")
+    if any(i < 0 or i >= len(batch.observations) for i in selected):
+        raise ValueError("検出画像の選択番号が不正です。")
+    if any(batch.observations[i].centers is None for i in selected):
+        raise ValueError("グリッド未検出画像を校正に使えません。")
+    obj_world = batch.board.object_points()
+    obj = [obj_world.copy() for _ in selected]
+    points = [batch.observations[i].centers.copy() for i in selected]
+    labels = [batch.observations[i].label for i in selected]
+    try:
+        rms, camera, dist, rvecs, tvecs = cv2.calibrateCamera(
+            obj, points, batch.image_size, None, None,
+        )
+    except cv2.error as exc:
+        raise ValueError("校正失敗。誤検出画像を除外し、異なる方向から撮影してください。") from exc
+    if not (math.isfinite(float(rms)) and np.isfinite(camera).all()
+            and np.isfinite(dist).all() and camera[0, 0] > 0 and camera[1, 1] > 0):
+        raise ValueError("校正係数が不正です。点の検出位置を確認してください。")
+    errors = []
+    for o, p, rvec, tvec in zip(obj, points, rvecs, tvecs):
+        projected, _ = cv2.projectPoints(o, rvec, tvec, camera, dist)
+        diff = projected.reshape(-1, 2) - p.reshape(-1, 2)
+        errors.append(float(np.sqrt(np.mean(np.sum(diff ** 2, axis=1)))))
+    # Reject a view only if its RMS is both anomalous compared with
+    # other views AND large in absolute pixels. Never silently discard
+    # strongly distorted but plausible views based on a tight 1px rule.
+    median_error = float(np.median(errors))
+    threshold = max(3.0, median_error * 3.5)
+    keep = [i for i, error in enumerate(errors) if error <= threshold]
+    rejected_as_outliers = []
+    if min_views <= len(keep) < len(selected):
+        rejected_as_outliers = [
+            f"{labels[i]}: 再投影RMSが高いため除外 ({errors[i]:.2f}px)"
+            for i in range(len(errors)) if i not in keep
+        ]
+        obj = [obj[i] for i in keep]
+        points = [points[i] for i in keep]
+        labels = [labels[i] for i in keep]
+        try:
+            rms, camera, dist, rvecs, tvecs = cv2.calibrateCamera(
+                obj, points, batch.image_size, None, None,
+            )
+        except cv2.error as exc:
+            raise ValueError("外れ値除外後の校正に失敗しました。") from exc
+        errors = []
+        for o, p, rvec, tvec in zip(obj, points, rvecs, tvecs):
+            projected, _ = cv2.projectPoints(o, rvec, tvec, camera, dist)
+            diff = projected.reshape(-1, 2) - p.reshape(-1, 2)
+            errors.append(float(np.sqrt(np.mean(np.sum(diff ** 2, axis=1)))))
+    overlay = next(
+        (batch.observations[i].preview_jpeg for i in selected if batch.observations[i].preview_jpeg),
+        None,
+    )
+    rejected = [
+        f"{o.label}: {o.issue or '校正から手動除外'}"
+        for i, o in enumerate(batch.observations)
+        if i not in selected
+    ] + rejected_as_outliers
+    return CalibrationResult(
+        batch.board, batch.image_size, camera,
+        np.asarray(dist, np.float64).reshape(5, 1),
+        float(rms), errors, labels, batch.attempted, rejected, overlay,
+    )
+
+
+def calibrate_dot_grid(
+    sources: ImageSource, board: DotGrid,
+    on_progress: Progress | None = None,
+    *, min_views: int = 3,
+) -> CalibrationResult:
+    """Programmatic API: conservative default observations, auto-selected only."""
+    batch = inspect_dot_grid_samples(sources, board, on_progress)
+    return calibrate_inspected_dot_grid(
+        batch, [
+            i for i, observation in enumerate(batch.observations)
+            if observation.centers is not None and observation.suggested
+        ],
+        min_views=min_views,
+    )
 
 def iter_video_samples(
     path: str | Path, *, first_frame: int = 0,
@@ -177,87 +450,6 @@ def calibration_from_dict(data: dict) -> CalibrationResult:
         list(data["accepted_frames"]), int(data["attempted_frames"]),
         list(data.get("rejected_frames", [])),
     )
-
-
-def calibrate_dot_grid(
-    sources: ImageSource, board: DotGrid,
-    on_progress: Progress | None = None,
-    *, min_views: int = 3,
-) -> CalibrationResult:
-    """Estimate K and (k1,k2,p1,p2,k3) from several diverse board poses."""
-    if min_views < 3:
-        raise ValueError("校正には3姿勢以上必要です。")
-    obj: list[np.ndarray] = []
-    img: list[np.ndarray] = []
-    accepted: list[str] = []
-    rejected: list[str] = []
-    image_size: tuple[int, int] | None = None
-    overlay_png: bytes | None = None
-    attempted = 0
-    world = board.object_points()
-    for label, image in sources:
-        attempted += 1
-        if image is None or image.ndim not in (2, 3) or image.dtype != np.uint8:
-            rejected.append(f"{label}: 画像の形式が不正")
-            if on_progress:
-                on_progress(attempted, 0)
-            continue
-        size = (image.shape[1], image.shape[0])
-        if image_size is None:
-            image_size = size
-        elif size != image_size:
-            rejected.append(f"{label}: 解像度が一致しない ({size} != {image_size})")
-            if on_progress:
-                on_progress(attempted, 0)
-            continue
-        corners = detect_dot_grid(image, board)
-        if corners is None:
-            rejected.append(f"{label}: ドット配列を検出できない")
-        else:
-            # Adjacent frames with an unchanged pose do not contribute useful
-            # geometry and can make the calibration ill-conditioned.
-            unique = all(
-                float(np.sqrt(np.mean(np.sum((corners.reshape(-1, 2) - previous.reshape(-1, 2)) ** 2, axis=1))))
-                >= max(3.0, min(size) * 0.004)
-                for previous in img
-            )
-            if not unique:
-                rejected.append(f"{label}: 既存サンプルとほぼ同じ配置")
-            else:
-                img.append(corners)
-                obj.append(world.copy())
-                accepted.append(label)
-                if overlay_png is None:
-                    overlay = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image.copy()
-                    cv2.drawChessboardCorners(overlay, (board.columns, board.rows), corners, True)
-                    ok, encoded = cv2.imencode(".png", overlay)
-                    if ok:
-                        overlay_png = bytes(encoded)
-        if on_progress:
-            on_progress(attempted, 0)
-    if image_size is None or len(img) < min_views:
-        raise ValueError(
-            f"ドット検出に成功した異なる姿勢が{len(img)}枚です。"
-            f"最低{min_views}枚、推奨10～20枚の異なる角度・位置・距離で撮影してください。"
-            f" 検証したサンプル: {attempted}枚"
-        )
-    try:
-        rms, camera, dist, rvecs, tvecs = cv2.calibrateCamera(
-            obj, img, image_size, None, None,
-        )
-    except cv2.error as exc:
-        raise ValueError(f"校正に失敗しました。撮影姿勢とドットの行列指定を確認してください: {exc}") from exc
-    if (not math.isfinite(float(rms)) or not np.isfinite(camera).all()
-            or not np.isfinite(dist).all() or camera[0, 0] <= 0 or camera[1, 1] <= 0):
-        raise ValueError("校正のパラメータが不正です。撮影方向を変えて撮影し直してください。")
-    errors: list[float] = []
-    for object_points, image_points, rvec, tvec in zip(obj, img, rvecs, tvecs):
-        projected, _ = cv2.projectPoints(object_points, rvec, tvec, camera, dist)
-        diff = projected.reshape(-1, 2) - image_points.reshape(-1, 2)
-        errors.append(float(np.sqrt(np.mean(np.sum(diff ** 2, axis=1)))))
-    return CalibrationResult(board, image_size, camera,
-                             np.asarray(dist, dtype=np.float64).reshape(5, 1), float(rms),
-                             errors, accepted, attempted, rejected, overlay_png)
 
 
 def undistort_output_geometry(
