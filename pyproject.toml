@@ -9,7 +9,7 @@ exclude = ["assets*", "tests*"]
 
 [project]
 name = "video-lab"
-version = "1.1.1"
+version = "1.1.2"
 description = "Extendable local Streamlit video analysis app with FPS conversion and optical flow"
 requires-python = ">=3.11"
 dependencies = [
