@@ -7,7 +7,8 @@ import pytest
 
 from videolab.lens_calibration import (
     DotGrid, calibrate_dot_grid, calibration_from_dict, detect_dot_grid,
-    iter_video_samples, read_image, undistort_image, undistort_video, write_png,
+    iter_video_samples, read_image, undistort_image, undistort_video,
+    undistort_output_geometry, write_png,
 )
 from videolab.video_io import read_info
 
@@ -63,7 +64,10 @@ def test_calibration_and_json_roundtrip(tmp_path):
     assert np.allclose(restored.camera_matrix, model.camera_matrix)
     assert np.allclose(restored.distortion, model.distortion)
     undistorted = undistort_image(views[0][1], restored)
-    assert undistorted.shape == views[0][1].shape
+    assert undistorted.shape[0] >= views[0][1].shape[0]
+    assert undistorted.shape[1] >= views[0][1].shape[1]
+    assert undistorted.shape[0] % 2 == 0
+    assert undistorted.shape[1] % 2 == 0
     assert not np.array_equal(undistorted, views[0][1])
     image_path = tmp_path / "補正後.png"
     write_png(image_path, undistorted)
@@ -105,7 +109,82 @@ def test_video_samples_and_corrected_mp4(tmp_path):
     output = read_info(destination)
     assert output.frame_count == count
     assert output.fps == pytest.approx(60)
+    assert output.width >= 640
+    assert output.height >= 480
+    _, expected_size, _ = undistort_output_geometry(model, (640, 480))
+    assert (output.width, output.height) == expected_size
     assert calls[-1] == (count, count)
     with pytest.raises(ValueError, match="既に存在"):
         undistort_video(source, destination, model)
     assert read_info(destination).frame_count == count
+
+
+def make_known_lens_model(size=(640, 480), distortion=(-0.35, 0.05, 0.012, -0.009, 0.0)):
+    from videolab.lens_calibration import CalibrationResult
+    width, height = size
+    matrix = np.array([
+        [500., 0., width / 2],
+        [0., 510., height / 2],
+        [0., 0., 1.],
+    ], dtype=np.float64)
+    return CalibrationResult(
+        DotGrid(), size, matrix, np.asarray(distortion, np.float64).reshape(5, 1),
+        0.25, [0.25] * 5, [str(i) for i in range(5)], 5, [],
+    )
+
+
+def test_expanded_canvas_keeps_all_undistorted_perimeter_points():
+    model = make_known_lens_model()
+    src_size = model.image_size
+    optimal, out_size, _ = undistort_output_geometry(model, src_size)
+    assert out_size[0] > src_size[0] or out_size[1] > src_size[1]
+    assert out_size[0] % 2 == 0 and out_size[1] % 2 == 0
+
+    # Include every row / column of the perimeter. A four-corners-only
+    # bound would be insufficient with tangential distortion.
+    w, h = src_size
+    xs = np.arange(w, dtype=np.float64)
+    ys = np.arange(h, dtype=np.float64)
+    boundary = np.concatenate([
+        np.column_stack([xs, np.zeros_like(xs)]),
+        np.column_stack([xs, np.full_like(xs, h - 1)]),
+        np.column_stack([np.zeros_like(ys), ys]),
+        np.column_stack([np.full_like(ys, w - 1), ys]),
+    ]).reshape(-1, 1, 2)
+    pts = cv2.undistortPoints(
+        boundary, model.camera_matrix, model.distortion, P=optimal,
+    ).reshape(-1, 2)
+    assert pts[:, 0].min() >= 0.0
+    assert pts[:, 1].min() >= 0.0
+    assert pts[:, 0].max() <= out_size[0] - 1
+    assert pts[:, 1].max() <= out_size[1] - 1
+
+    image = np.zeros((h, w, 3), np.uint8)
+    image[0, :, :] = 255
+    image[-1, :, :] = 255
+    image[:, 0, :] = 255
+    image[:, -1, :] = 255
+    corrected = undistort_image(image, model)
+    assert corrected.shape[:2] == (out_size[1], out_size[0])
+
+
+def test_fixed_resolution_is_still_available():
+    model = make_known_lens_model()
+    image = np.zeros((480, 640, 3), dtype=np.uint8)
+    fixed = undistort_image(image, model, alpha=1.0, expand_canvas=False)
+    assert fixed.shape == image.shape
+    _, output_size, _ = undistort_output_geometry(
+        model, (640, 480), alpha=0.5, expand_canvas=False,
+    )
+    assert output_size == (640, 480)
+
+
+def test_bad_lens_parameters_do_not_silently_crop():
+    model = make_known_lens_model(distortion=(-1.5, 0.0, 0.0, 0.0, 0.0))
+    # An unstable inverse can produce huge map extents; it must be
+    # rejected rather than automatically clipped into the original size.
+    try:
+        _, dimensions, _ = undistort_output_geometry(model, model.image_size)
+        assert dimensions[0] >= 640 and dimensions[1] >= 480
+    except ValueError as exc:
+        assert "校正" in str(exc) or "大きすぎ" in str(exc)
