@@ -14,6 +14,7 @@ from streamlit_image_coordinates import streamlit_image_coordinates
 import streamlit.components.v1 as components
 
 from videolab.edge_ui import render_edge_counter_tab
+from videolab.lens_ui import render_lens_calibration_tab
 from videolab.fps_seek import export_fps_with_seek
 from videolab.playback_speed import fps_to_multiplier, multiplier_to_fps, MIN_OUTPUT_FPS
 from videolab.segments import seconds_to_interval
@@ -34,7 +35,7 @@ def load_selection_frame(path: str, signature: str, index: int):
 
 st.set_page_config(page_title="Video Lab", page_icon="🎞️", layout="wide")
 st.title("Video Lab | 動画計測ツール")
-st.caption("ローカル実行用：動画再生・寸法校正・画像処理・エッジ解析・FPS変更・オプティカルフロー解析。")
+st.caption("ローカル実行用：動画再生・寸法校正・画像処理・エッジ解析・FPS変更・オプティカルフロー・レンズひずみ補正。")
 
 if "workdir" not in st.session_state:
     st.session_state.workdir = str(Path(tempfile.mkdtemp(prefix="videolab_")))
@@ -95,7 +96,7 @@ if source_path is not None:
     else:
         st.info("このファイルのFPS等をOpenCVから取得できません。FFmpeg変換が成功した場合でも撮影FPSは別途確認してください。")
 
-player_tab, image_tab, edge_tab, fps_tab, flow_tab = st.tabs(["その場で再生・コマ送り", "画像計測・画像処理", "エッジ解析（Edge Counter）", "再生FPS変更・DL", "オプティカルフロー解析"])
+player_tab, image_tab, edge_tab, fps_tab, flow_tab, lens_tab = st.tabs(["その場で再生・コマ送り", "画像計測・画像処理", "エッジ解析（Edge Counter）", "再生FPS変更・DL", "オプティカルフロー解析", "レンズひずみ補正"])
 with player_tab:
     st.subheader("その場で再生速度変更・フレーム送り")
     st.write("MP4（H.264）等は直接再生。AVIなどは**元FPSを維持**した互換MP4に変換して表示し、再生速度はプレーヤー内で変更できます。")
@@ -185,6 +186,11 @@ with image_tab:
 
 with edge_tab:
     render_edge_counter_tab(source_path, video)
+
+
+# Calibration from still images must also work without a globally loaded video.
+with lens_tab:
+    render_lens_calibration_tab(source_path, video, workdir)
 
 
 if video is None or source_path is None:
