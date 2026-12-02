@@ -10,9 +10,10 @@ import numpy as np
 import streamlit as st
 
 from .lens_calibration import (
-    CalibrationResult, DotGrid, calibrate_dot_grid, calibration_from_dict,
-    iter_video_samples, read_image, undistort_image, undistort_output_geometry,
-    undistort_video,
+    CalibrationResult, DotGrid, DotDetectionOptions,
+    inspect_dot_grid_samples, calibrate_inspected_dot_grid,
+    calibration_from_dict, iter_video_samples, read_image,
+    undistort_image, undistort_output_geometry, undistort_video,
 )
 from .progress_ui import JobProgress
 from .video_io import read_info
@@ -150,31 +151,192 @@ def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: P
             elif folder:
                 st.warning("指定フォルダが見つかりません。")
 
-    if st.button("ドットを検出してカメラを校正", type="primary", key="lens_calibrate", disabled=inputs is None):
-        progress = JobProgress("ドット検出・カメラ校正", unit="画像")
+    with st.expander("ドット検出条件（背景の誤検出対策）", expanded=False):
+        st.caption(
+            "背景の模様や反射を拾う場合は、最小面積・凸形状度を調整してください。"
+            "円形度は斜め撮影に対応するため固定していません。"
+        )
+        col_a, col_b, col_c = st.columns(3)
+        min_area = float(col_a.number_input(
+            "ドット候補の最小面積（px²）", min_value=3.0, max_value=1000000.0,
+            value=12.0, step=5.0, key="lens_blob_min_area",
+        ))
+        max_area = float(col_b.number_input(
+            "最大面積（px²、0で自動）", min_value=0.0, max_value=100000000.0,
+            value=0.0, step=100.0, key="lens_blob_max_area",
+        ))
+        convexity = float(col_c.slider(
+            "凸形状度の下限（0で無効）", 0.0, 0.95, 0.70, 0.05,
+            key="lens_blob_convexity",
+        ))
+        clustering = st.checkbox(
+            "高傾斜用クラスタリングでも探索する（背景模様が多い動画では誤検出に注意）",
+            value=False, key="lens_enable_clustering",
+        )
+
+    try:
+        detection_options = DotDetectionOptions(
+            min_area_px=min_area, max_area_px=max_area,
+            min_convexity=convexity, allow_clustering=clustering,
+        )
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+
+    # Clear prior results when the source, board geometry, or detector
+    # settings change. A new selection must not reuse stale centers.
+    identity = None
+    if inputs is not None:
+        if inputs[0] == "video":
+            filename = inputs[1]
+            info = filename.stat()
+            identity = (
+                "video", str(filename.resolve()), info.st_size, info.st_mtime_ns,
+                inputs[2:],
+            )
+        elif inputs[0] == "uploads":
+            identity = (
+                "uploads",
+                tuple((item.name, item.size) for item in inputs[1]),
+            )
+        elif inputs[0] == "folder":
+            filename = inputs[1]
+            identity = (
+                "folder", str(filename.resolve()),
+                tuple((p.name, p.stat().st_size, p.stat().st_mtime_ns)
+                      for p in sorted(filename.iterdir())
+                      if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS),
+            )
+    scan_token = (board, detection_options, identity)
+    if st.session_state.get("lens_scan_token") != scan_token:
+        st.session_state["lens_scan_token"] = scan_token
+        st.session_state.pop("lens_scan_batch", None)
+        st.session_state.pop("lens_selection_indices", None)
+        st.session_state.pop("lens_model", None)
+        st.session_state.pop("lens_png", None)
+        st.session_state.pop("lens_video_path", None)
+        st.session_state.pop("lens_video_preview", None)
+
+    if st.button(
+        "① ドット候補を検出して画像を確認", type="primary",
+        key="lens_scan", disabled=inputs is None,
+    ):
+        progress = JobProgress("ドット候補の検出", unit="画像")
         try:
             assert inputs is not None
             if inputs[0] == "video":
-                frames = iter_video_samples(inputs[1], first_frame=inputs[2],
-                                            last_frame=inputs[3], max_samples=inputs[4])
+                frames = iter_video_samples(
+                    inputs[1], first_frame=inputs[2],
+                    last_frame=inputs[3], max_samples=inputs[4],
+                )
             elif inputs[0] == "uploads":
                 frames = _uploaded_images(inputs[1])
             else:
                 frames = _folder_images(inputs[1])
-            model = calibrate_dot_grid(
-                frames, board,
-                on_progress=lambda done, _: progress.update(done, expected_samples,
-                                                              stage="ドット中心を検出中"),
+            batch = inspect_dot_grid_samples(
+                frames, board, options=detection_options,
+                on_progress=lambda done, _: progress.update(
+                    done, expected_samples, stage="格子パターンを検出中",
+                ),
             )
-            progress.finish(f"{len(model.accepted_labels)}姿勢を採用")
-            st.session_state["lens_model"] = model
-            st.session_state.pop("lens_png", None)
-            st.session_state.pop("lens_video_path", None)
-            st.session_state.pop("lens_video_preview", None)
-            st.success("カメラ校正が完了しました。")
+            progress.finish(f"{sum(o.centers is not None for o in batch.observations)}画像で検出")
+            st.session_state["lens_scan_batch"] = batch
+            st.session_state["lens_selection_indices"] = [
+                i for i, obs in enumerate(batch.observations) if obs.suggested
+            ]
+            st.success("検出が完了しました。誤検出を含む画像を除外してから校正してください。")
         except Exception as exc:
             progress.fail()
-            st.error(f"校正に失敗: {exc}")
+            st.session_state.pop("lens_scan_batch", None)
+            st.error(f"検出失敗: {exc}")
+
+    batch = st.session_state.get("lens_scan_batch")
+    if batch is not None:
+        st.markdown("#### 検出結果を確認・採用画像を選択")
+        total_detected = sum(obs.centers is not None for obs in batch.observations)
+        suggested = sum(obs.suggested for obs in batch.observations)
+        counts = st.columns(3)
+        counts[0].metric("検出候補画像数", f"{batch.attempted}")
+        counts[1].metric("格子を検出できた画像", f"{total_detected}")
+        counts[2].metric("校正に推奨する画像", f"{suggested}")
+        st.caption(
+            "画像上の**オレンジ色の円**は抽出されたドット候補、"
+            "**緑の線・マーカー**は校正に使う格子点です。"
+            "赤が先頭点、青が最後の点です。"
+            "格子に無関係な背景上に緑の点があれば、その画像を校正から除外してください。"
+        )
+        st.dataframe(
+            [
+                {
+                    "番号": i + 1, "画像／フレーム": obs.label,
+                    "ドット候補数": obs.candidate_blobs,
+                    "格子検出": "成功" if obs.centers is not None else "未検出",
+                    "判定": obs.issue or "推奨",
+                }
+                for i, obs in enumerate(batch.observations)
+            ],
+            hide_index=True, use_container_width=True,
+        )
+        if batch.observations:
+            chosen = st.selectbox(
+                "検出した点を確認する画像／フレーム",
+                options=list(range(len(batch.observations))),
+                format_func=lambda i: (
+                    f"{i + 1}: {batch.observations[i].label}"
+                    f"（{batch.observations[i].issue or '推奨'}）"
+                ),
+                key="lens_preview_sample_index",
+            )
+            selected_obs = batch.observations[chosen]
+            if selected_obs.preview_jpeg:
+                st.image(
+                    selected_obs.preview_jpeg,
+                    caption=f"{selected_obs.label} / {selected_obs.issue or '正常候補'}",
+                    use_container_width=True,
+                )
+            else:
+                st.warning(selected_obs.issue or "この画像をプレビューできません。")
+
+        valid = [
+            i for i, obs in enumerate(batch.observations)
+            if obs.centers is not None
+        ]
+        approved = st.multiselect(
+            "② 校正に使用する画像（誤検出を除外）",
+            options=valid,
+            format_func=lambda i: (
+                f"{i + 1}: {batch.observations[i].label}"
+                + (f" [要確認: {batch.observations[i].issue}]"
+                   if batch.observations[i].issue else "")
+            ),
+            key="lens_selection_indices",
+            help="推奨画像が初期選択されます。誤検出画像は外し、"
+                 "必要なら要確認画像も目視後に追加できます。最低3姿勢必要です。",
+        )
+        if any(batch.observations[i].issue for i in approved):
+            st.warning("要確認と判定された画像が含まれています。"
+                       "緑の格子点が正しいことを必ず確認してください。")
+        if len(approved) < 3:
+            st.info("最低3枚の異なる姿勢の画像を選択してください（推奨10〜20姿勢）。")
+        if st.button(
+            "③ 選択した画像だけでカメラを校正",
+            type="primary", key="lens_calibrate",
+            disabled=len(approved) < 3,
+        ):
+            try:
+                model = calibrate_inspected_dot_grid(batch, approved)
+                st.session_state["lens_model"] = model
+                st.session_state.pop("lens_png", None)
+                st.session_state.pop("lens_video_path", None)
+                st.session_state.pop("lens_video_preview", None)
+                st.success(
+                    f"カメラ校正完了：{len(model.accepted_labels)}姿勢、"
+                    f"再投影RMS {model.rms_px:.3f}px"
+                )
+            except Exception as exc:
+                st.error(f"校正失敗: {exc}")
+    else:
+        st.info("まずドット候補を検出し、検出した点の位置を確認してください。")
 
     with st.expander("保存済みの校正パラメータを読み込む（JSON）"):
         json_file = st.file_uploader("以前のVideoLab校正JSON", type=["json"], key="lens_json_upload")
