@@ -59,6 +59,12 @@ def _load_target_image(uploaded, filename: str) -> tuple[str, np.ndarray]:
     return path.name, read_image(path)
 
 
+def _clear_lens_correction_results() -> None:
+    """Never reuse a calibration after changing which dot samples are trusted."""
+    for key in ("lens_model", "lens_png", "lens_video_path", "lens_video_preview"):
+        st.session_state.pop(key, None)
+
+
 def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: Path) -> None:
     """Work without a globally loaded video (calibration stills are sufficient)."""
     st.subheader("ドットボードによるレンズひずみ校正・補正")
@@ -310,6 +316,7 @@ def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: P
                    if batch.observations[i].issue else "")
             ),
             key="lens_selection_indices",
+            on_change=_clear_lens_correction_results,
             help="推奨画像が初期選択されます。誤検出画像は外し、"
                  "必要なら要確認画像も目視後に追加できます。最低3姿勢必要です。",
         )
@@ -323,6 +330,7 @@ def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: P
             type="primary", key="lens_calibrate",
             disabled=len(approved) < 3,
         ):
+            _clear_lens_correction_results()
             try:
                 model = calibrate_inspected_dot_grid(batch, approved)
                 st.session_state["lens_model"] = model
