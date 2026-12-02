@@ -169,6 +169,7 @@ def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: P
             st.session_state["lens_model"] = model
             st.session_state.pop("lens_png", None)
             st.session_state.pop("lens_video_path", None)
+            st.session_state.pop("lens_video_preview", None)
             st.success("カメラ校正が完了しました。")
         except Exception as exc:
             progress.fail()
@@ -185,6 +186,7 @@ def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: P
                 st.session_state["lens_model"] = model
                 st.session_state.pop("lens_png", None)
                 st.session_state.pop("lens_video_path", None)
+                st.session_state.pop("lens_video_preview", None)
                 st.success("校正パラメータを読み込みました。")
             except (ValueError, KeyError, TypeError, UnicodeDecodeError) as exc:
                 st.error(f"パラメータの読込失敗: {exc}")
@@ -246,12 +248,15 @@ def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: P
                     raise RuntimeError("補正画像をPNGに変換できません。")
                 st.session_state["lens_png"] = bytes(png)
                 st.session_state["lens_png_name"] = Path(name).stem + "_undistorted.png"
+                st.session_state["lens_preview_before"] = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 st.session_state["lens_preview"] = cv2.cvtColor(corrected, cv2.COLOR_BGR2RGB)
                 st.success("画像の補正が完了しました。")
             except Exception as exc:
                 st.error(f"補正失敗: {exc}")
         if st.session_state.get("lens_png"):
-            st.image(st.session_state["lens_preview"], caption="ひずみ補正後", use_container_width=True)
+            before_col, after_col = st.columns(2)
+            before_col.image(st.session_state["lens_preview_before"], caption="元画像", use_container_width=True)
+            after_col.image(st.session_state["lens_preview"], caption="レンズひずみ補正後", use_container_width=True)
             st.download_button("補正PNGをダウンロード", data=st.session_state["lens_png"],
                                file_name=st.session_state["lens_png_name"], mime="image/png",
                                key="lens_png_download")
@@ -274,6 +279,31 @@ def render_lens_calibration_tab(source_path: Path | None, video_info, workdir: P
                                     key="lens_target_video_out")
         st.caption("動画はフレームごとに補正してH.264 MP4に再エンコードします。音声は出力しません。"
                    "大容量動画はブラウザにアップロードせず、絶対パスを使用してください。")
+        if st.button("先頭フレームで補正前後をプレビュー", key="lens_video_show_preview",
+                     disabled=target_video is None or not target_video.is_file()):
+            cap = None
+            try:
+                assert target_video is not None
+                cap = cv2.VideoCapture(str(target_video))
+                ok, frame = cap.read()
+                if not ok:
+                    raise ValueError("動画の先頭フレームを読み込めません。")
+                corrected = undistort_image(frame, model, alpha=alpha)
+                st.session_state["lens_video_preview"] = (
+                    str(target_video), alpha,
+                    cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
+                    cv2.cvtColor(corrected, cv2.COLOR_BGR2RGB),
+                )
+            except Exception as exc:
+                st.error(f"プレビューを作成できません: {exc}")
+            finally:
+                if cap is not None:
+                    cap.release()
+        video_preview = st.session_state.get("lens_video_preview")
+        if video_preview is not None and target_video is not None and video_preview[:2] == (str(target_video), alpha):
+            before_col, after_col = st.columns(2)
+            before_col.image(video_preview[2], caption="元動画の先頭フレーム", use_container_width=True)
+            after_col.image(video_preview[3], caption="補正後の先頭フレーム", use_container_width=True)
         if st.button("補正済みMP4を書き出す", type="primary", key="lens_undistort_video",
                      disabled=target_video is None or not target_video.is_file()):
             progress = JobProgress("レンズひずみ補正動画")
